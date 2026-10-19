@@ -124,6 +124,11 @@ Options:
     --skip=partnames                   Skip reading partition with names "partname1,partname2,etc."
     --genxml                           Generate rawprogram[lun].xml
     --devicemodel=value                Set device model
+    --oplus-vip                        Enable the OPPO/OnePlus VIP handshake
+    --oplus-digest=filename            OPPO/OnePlus signed digest table (Digest.elf / Digest.mbn)
+    --oplus-sign=filename              OPPO/OnePlus signature (Sign.bin) sent after the EnableVip verify step
+    --oplus-label=label                Partition label used to authorise reads/writes on OPPO/OnePlus VIP targets
+    --skipinitialread                  Skip the first storage sector read done by configure
     --portname=portname                Set serial port name (/dev/ttyUSB0 for Linux/MAC; \\\\.\\COM1 for Windows)
     --serial                           Use serial port (port autodetection)
     --slot                             Set active slot for setactiveslot [a or b]
@@ -155,14 +160,29 @@ def _extract_vip_options(argv):
     """Pull the global VIP options out of argv before docopt sees them.
 
     They apply to every flashing command, so listing them in all ~30 usage
-    patterns would only add noise.
+    patterns would only add noise. Options defaulting to False are flags,
+    all others take a value.
     """
-    opts = {"--vip-table-path": None, "--create-digests": None}
+    opts = {
+        # Qualcomm VIP (qdl compatible digest tables)
+        "--vip-table-path": None,
+        "--create-digests": None,
+        # OPPO/OnePlus VIP (signed Digest.elf + Sign.bin from the firmware)
+        "--oplus-vip": False,
+        "--oplus-digest": None,
+        "--oplus-sign": None,
+        "--oplus-label": None,
+        "--skipinitialread": False,  # do not probe the storage in configure()
+    }
     rest = list(argv[:1])
     i = 1
     while i < len(argv):
         arg = argv[i]
         for key in list(opts):
+            if opts[key] is False and arg == key:
+                opts[key] = True
+                i += 1
+                break
             if arg == key and i + 1 < len(argv):
                 opts[key] = argv[i + 1]
                 i += 2
