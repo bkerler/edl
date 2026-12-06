@@ -6,6 +6,7 @@
 # !!!!! If you use this code in commercial products, your product is automatically
 # GPLv3 and has to be open sourced under GPLv3 as well. !!!!!
 import sys
+from types import ModuleType
 
 termios: ModuleType | None = None
 if not sys.platform.startswith('win32'):
@@ -27,7 +28,6 @@ def _reset_input_buffer_org(self):
 import inspect
 import logging
 import time
-from types import ModuleType
 from typing import Any
 
 import serial
