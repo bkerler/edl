@@ -229,6 +229,8 @@ class firehose(metaclass=LogBase):
         self.serial = serial
         self.devicemodel = devicemodel
         self.skipresponse = skipresponse
+        # set when the loader sends read data before its only ACK, only reads use the skipresponse path then
+        self.read_data_before_ack = False
         self.luns = luns
         self.supported_functions = []
         self.lunsizes = {}
@@ -771,7 +773,7 @@ class firehose(metaclass=LogBase):
                f" start_sector=\"{start_sector}\""
         data += self.nand_pages_attr() + "/>\n</data>"
 
-        rsp = self.xmlsend(data, self.skipresponse)
+        rsp = self.xmlsend(data, self.skipresponse or self.read_data_before_ack)
         self.cdc.xmlread = False
         time.sleep(0.01)
         if not rsp.resp:
@@ -833,8 +835,9 @@ class firehose(metaclass=LogBase):
         data += self.nand_pages_attr() + "/>\n</data>"
 
         progbar = progress(self.cfg.SECTOR_SIZE_IN_BYTES)
-        rsp = self.xmlsend(data, self.skipresponse)
-        if "value" in rsp.data and rsp.data["value"] == "NAK":
+        rsp = self.xmlsend(data, self.skipresponse or self.read_data_before_ack)
+        # rsp.data is a dict on most paths, but raw bytes on others (skipresponse, rawmode="false")
+        if isinstance(rsp.data, dict) and rsp.data.get("value") == "NAK":
             return rsp
         self.cdc.xmlread = False
         resData = bytearray()
@@ -844,6 +847,18 @@ class firehose(metaclass=LogBase):
             return rsp
         else:
             bytestoread = self.cfg.SECTOR_SIZE_IN_BYTES * num_partition_sectors
+            if isinstance(rsp.data, (bytes, bytearray)) and rsp.data:
+                # Some loaders (TCL / KaiOS) send the sector data and the final ACK with rawmode="false"
+                # without an ACK with rawmode="true" first, so xmlsend has already read the whole transfer.
+                # Take the data from there instead of waiting for bytes that will never arrive, and send
+                # later reads (here and in cmd_read) the skipresponse way, which streams instead of buffering.
+                if self.xml.getresponse(rsp.data).get("rawmode") == "false":
+                    self.cdc.xmlread = True
+                    if len(rsp.data) < bytestoread or not rsp.data[bytestoread:].startswith(b"<?xml"):
+                        self.error("Unexpected read response layout from loader")
+                        return response(resp=False, data=resData, error=rsp.log)
+                    self.read_data_before_ack = True
+                    return response(resp=True, data=rsp.data[:bytestoread])
             total = bytestoread
             if display:
                 progbar.show_progress(prefix="Read", pos=total - bytestoread, total=total, display=display)
@@ -884,7 +899,8 @@ class firehose(metaclass=LogBase):
             resp = self.cmd_read_buffer(lun, 0, 1, False)
         except Exception as err:
             self.debug(str(err))
-            self.skipresponse = True
+            # retry the read the skipresponse way, but keep writes waiting for their ACK (#808)
+            self.read_data_before_ack = True
             resp = self.cmd_read_buffer(lun, 0, 1, False)
 
         if not resp.resp:
@@ -1111,7 +1127,7 @@ class firehose(metaclass=LogBase):
                             self.error(f"Error:{rsp}")
                             sys.exit()
                     except Exception as e:
-                        pass
+                        self.error(f"Error on configure: {type(e).__name__}: {e}")
                 elif "ERROR" in line or "WARN" in line:
                     if "ERROR" in line:
                         self.error(line)
