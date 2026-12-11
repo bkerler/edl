@@ -52,6 +52,12 @@ def _file_size(path, log):
         return 0
 
 
+def getoptarg(arguments, name):
+    """Return an optional argument value, treating empty and "None" as unset."""
+    value = arguments.get(name)
+    return None if value in (None, "", "None") else value
+
+
 class firehose_client(metaclass=LogBase):
     __logger: logging.Logger
 
@@ -80,6 +86,15 @@ class firehose_client(metaclass=LogBase):
         self.cfg.MaxPayloadSizeToTargetInBytes = getint(arguments["--maxpayload"])
         self.cfg.SECTOR_SIZE_IN_BYTES = getint(arguments["--sectorsize"])
         self.cfg.PAGES_PER_BLOCK = getint(arguments["--pagesperblock"])
+        # OPPO/OnePlus VIP support
+        self.cfg.OplusVIP = bool(arguments.get("--oplus-vip", False))
+        self.cfg.OplusVIPDigest = getoptarg(arguments, "--oplus-digest")
+        self.cfg.OplusVIPSign = getoptarg(arguments, "--oplus-sign")
+        self.cfg.OplusVIPLabel = getoptarg(arguments, "--oplus-label")
+        if self.cfg.OplusVIPDigest or self.cfg.OplusVIPSign:
+            self.cfg.OplusVIP = True
+        if self.cfg.OplusVIP and not self.cfg.OplusVIPDigest:
+            self.warning("OPPO/OnePlus VIP enabled but no --oplus-digest given, the target will reject access")
         self.cfg.bit64 = sahara.bit64
         devicemodel = ""
         skipresponse = False
@@ -284,7 +299,8 @@ class firehose_client(metaclass=LogBase):
                     luns = self.getluns(options)
                     for lun in luns:
                         partfilename = filenames[i] + ".lun%d" % lun
-                        if self.firehose.cmd_read(lun, 0, 32, partfilename):
+                        if self.firehose.cmd_read(lun, 0, 32, partfilename,
+                                                  label=self.firehose.oplus_vip_gpt_label()):
                             self.printer(
                                 f"Dumped sector {str(0)} with sector count {str(32)} " +
                                 f"as {partfilename}.")
@@ -295,7 +311,8 @@ class firehose_client(metaclass=LogBase):
                 if res[0]:
                     lun = res[1]
                     rpartition = res[2]
-                    if self.firehose.cmd_read(lun, rpartition.sector, rpartition.sectors, partfilename):
+                    if self.firehose.cmd_read(lun, rpartition.sector, rpartition.sectors, partfilename,
+                                              label=rpartition.name):
                         self.printer(
                             f"Dumped sector {str(rpartition.sector)} with sector count {str(rpartition.sectors)} " +
                             f"as {partfilename}.")
@@ -374,7 +391,8 @@ class firehose_client(metaclass=LogBase):
                     self.info(
                         f"Dumping partition {str(partition.name)} with sector count {str(partition.sectors)} " +
                         f"as {filename}.")
-                    if self.firehose.cmd_read(lun, partition.sector, partition.sectors, filename):
+                    if self.firehose.cmd_read(lun, partition.sector, partition.sectors, filename,
+                                              label=partition.name):
                         self.info(f"Dumped partition {str(partition.name)} with sector count " +
                                   f"{str(partition.sectors)} as {filename}.")
             return True
@@ -748,6 +766,7 @@ class firehose_client(metaclass=LogBase):
             bad = False
             for partitionname in partitions:
                 startsector = 0
+                label = None
                 filename = filenames[i]
                 i += 1
                 if not os.path.exists(filename):
@@ -757,6 +776,7 @@ class firehose_client(metaclass=LogBase):
                 if partitionname.lower() == "gpt":
                     sectors = _file_size(filename, self.error) // self.firehose.cfg.SECTOR_SIZE_IN_BYTES
                     res = [True, lun, sectors]
+                    label = self.firehose.oplus_vip_gpt_label()
                 else:
                     res = self.firehose.detect_partition(options, partitionname)
                 if res[0]:
@@ -773,9 +793,10 @@ class firehose_client(metaclass=LogBase):
                             bad = True
                             continue
                         startsector = partition.sector
+                        label = partition.name
                     if self.firehose.modules is not None:
                         self.firehose.modules.writeprepare()
-                    if self.firehose.cmd_program(lun, startsector, filename):
+                    if self.firehose.cmd_program(lun, startsector, filename, label=label):
                         self.printer(f"Wrote {filename} to sector {str(startsector)}.")
                     else:
                         self.printer(f"Error writing {filename} to sector {str(startsector)}.")
@@ -842,7 +863,7 @@ class firehose_client(metaclass=LogBase):
                                        f"only has {partition.sectors}.")
                             return False
                         self.printer(f"Writing {filename} to partition {str(partition.name)}.")
-                        self.firehose.cmd_program(lun, partition.sector, filename)
+                        self.firehose.cmd_program(lun, partition.sector, filename, label=partition.name)
                     else:
                         if partname[0:3] == "gpt" or partname[-3:] == "xml":
                             self.printer(f"Can't find a partition named {partname} in the gpt, but continuing anyway.")
@@ -907,7 +928,7 @@ class firehose_client(metaclass=LogBase):
                 for partitionname in partitions:
                     if partitionname in guid_gpt.partentries:
                         partition = guid_gpt.partentries[partitionname]
-                        self.firehose.cmd_erase(lun, partition.sector, partition.sectors)
+                        self.firehose.cmd_erase(lun, partition.sector, partition.sectors, label=partition.name)
                         self.printer(
                             f"Erased {partitionname} starting at sector {str(partition.sector)} " +
                             f"with sector count {str(partition.sectors)}.")
@@ -932,7 +953,7 @@ class firehose_client(metaclass=LogBase):
                     self.firehose.modules.writeprepare()
                 if partitionname in guid_gpt.partentries:
                     partition = guid_gpt.partentries[partitionname]
-                    self.firehose.cmd_erase(lun, partition.sector, sectors)
+                    self.firehose.cmd_erase(lun, partition.sector, sectors, label=partition.name)
                     self.printer(
                         f"Erased {partitionname} starting at sector {str(partition.sector)} " +
                         f"with sector count {str(sectors)}.")
