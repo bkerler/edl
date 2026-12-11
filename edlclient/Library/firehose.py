@@ -550,6 +550,30 @@ class firehose(metaclass=LogBase):
             tmp += res
         return tmp
 
+    def read_refused(self, chunk, bytestoread):
+        """Check the first bytes of a read that was sent without waiting for the response.
+
+        Nothing has told us yet whether the loader accepted the read. If it refused, its log
+        and NAK arrive where the data should be. Taken for data, they would end up in the
+        result and the read loop would then wait forever for the rest.
+
+        Returns (log lines, None) for a refused read and (None, bytes read so far) otherwise.
+        """
+        if not chunk.startswith(b"<?xml"):
+            return None, chunk
+        chunk = bytearray(chunk)
+        # A NAK is short and is the last thing the loader sends. Read data keeps coming. So
+        # read on until the loader goes quiet: only a NAK followed by silence is a refusal.
+        # Data that merely starts like xml is handed back in order, nothing is lost.
+        while len(chunk) < min(bytestoread, self.cfg.MaxXMLSizeInBytes):
+            more = self.cdc.read(timeout=None)
+            if more == b"":
+                if self.xml.getresponse(chunk).get("value") == "NAK":
+                    return self.xml.getlog(chunk), None
+                break
+            chunk += more
+        return None, chunk
+
     def nand_pages_attr(self):
         if self.cfg.MemoryName.lower() == "nand" and self.cfg.PAGES_PER_BLOCK:
             return f" PAGES_PER_BLOCK=\"{self.cfg.PAGES_PER_BLOCK}\""
@@ -787,7 +811,11 @@ class firehose(metaclass=LogBase):
             usb_read = self.cdc.read
             progbar.show_progress(prefix="Read", pos=0, total=total, display=display)
             worker = Thread(target=writedata, args=(filename, self.rq), daemon=True)
-            worker.start()
+            # The worker creates the output file. If the response was skipped, wait with that
+            # until the first bytes show that the loader accepted the read.
+            unchecked = bytestoread > 0 and (self.skipresponse or self.read_data_before_ack)
+            if not unchecked:
+                worker.start()
             while bytestoread > 0:
                 if self.cdc.is_serial:
                     maxsize = self.cfg.MaxPayloadSizeFromTargetInBytes
@@ -796,6 +824,18 @@ class firehose(metaclass=LogBase):
                 size = min(maxsize, bytestoread)
                 data = usb_read(size)
                 if len(data) > 0:
+                    if unchecked:
+                        unchecked = False
+                        refused, data = self.read_refused(data, bytestoread)
+                        if refused is not None:
+                            # The loader said no. Report it and leave no file, as on the normal path.
+                            self.cdc.xmlread = True
+                            self.error("Error:")
+                            for line in refused:
+                                self.error(line)
+                                self.lasterror += bytes(line + "\n", "utf-8")
+                            return False
+                        worker.start()
                     self.rq.put(data)
                     bytestoread -= len(data)
                     show_progress(prefix="Read", pos=total - bytestoread, total=total, display=display)
@@ -862,8 +902,15 @@ class firehose(metaclass=LogBase):
             total = bytestoread
             if display:
                 progbar.show_progress(prefix="Read", pos=total - bytestoread, total=total, display=display)
+            unchecked = self.skipresponse or self.read_data_before_ack
             while bytestoread > 0:
                 tmp = self.cdc.read(min(self.cdc.maxsize, bytestoread))
+                if unchecked and tmp:
+                    unchecked = False
+                    refused, tmp = self.read_refused(tmp, bytestoread)
+                    if refused is not None:
+                        self.cdc.xmlread = True
+                        return response(resp=False, data=resData, error=refused)
                 size = len(tmp)
                 bytestoread -= size
                 resData.extend(tmp)
