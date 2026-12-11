@@ -899,6 +899,13 @@ class firehose(metaclass=LogBase):
                         return response(resp=False, data=resData, error=rsp.log)
                     self.read_data_before_ack = True
                     return response(resp=True, data=rsp.data[:bytestoread])
+                if b"<response value" not in rsp.data:
+                    # xmlsend gave up waiting, so the reply has data but no response. Report that
+                    # here. The read loop below would wait forever for bytes that are not coming.
+                    self.cdc.xmlread = True
+                    error = ["Read reply from loader ended without a response"]
+                    self.error(error[0])
+                    return response(resp=False, data=resData, error=error)
             total = bytestoread
             if display:
                 progbar.show_progress(prefix="Read", pos=total - bytestoread, total=total, display=display)
@@ -947,8 +954,15 @@ class firehose(metaclass=LogBase):
         except Exception as err:
             self.debug(str(err))
             # retry the read the skipresponse way, but keep writes waiting for their ACK (#808)
+            before = self.read_data_before_ack
             self.read_data_before_ack = True
-            resp = self.cmd_read_buffer(lun, 0, 1, False)
+            try:
+                resp = self.cmd_read_buffer(lun, 0, 1, False)
+            finally:
+                # Only this one retry is streamed. A loader that really sends its data first is
+                # recognised by cmd_read_buffer, which sets the flag itself. Leaving it set here
+                # would stream every later read from a normal loader and save its ACK as data.
+                self.read_data_before_ack = before
 
         if not resp.resp:
             for line in resp.error:

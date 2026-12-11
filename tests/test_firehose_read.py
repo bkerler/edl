@@ -299,3 +299,51 @@ def test_short_reply_is_an_error_not_a_hang(disk):
     rsp = probe(fh)
     assert not rsp.resp
     assert fh.read_data_before_ack is False
+
+
+def test_reply_without_a_response_is_an_error_not_a_hang(disk):
+    """The loader sends the sector and then goes quiet: no log, no ACK.
+
+    xmlsend gives up after a short wait and hands back what it has. Without a response
+    in it there is nothing more to wait for, so the read must fail with a message.
+    """
+    fh, loader = connect(disk, data_first=True)
+    real_reply = loader.reply_read
+
+    def data_only(payload):
+        real_reply(payload)
+        del loader.to_host[1:]  # keep the sector, drop the log and the ACK
+
+    loader.reply_read = data_only
+    rsp = probe(fh)
+    assert not rsp.resp
+    assert "without a response" in " ".join(rsp.error)
+    assert fh.read_data_before_ack is False
+
+
+def test_gpt_retry_does_not_change_later_reads(disk, monkeypatch, tmp_path):
+    """get_gpt streams its one retry. On a normal loader the reads after it must not be streamed.
+
+    A normal loader sends an ACK before the data. A streamed read would save that ACK
+    into the dump as if it were data, for the rest of the session.
+    """
+    fh, _ = connect(disk, data_first=False)
+    real_read = fh.cmd_read_buffer
+    calls = []
+
+    def fail_once(*args, **kwargs):
+        calls.append(args)
+        if len(calls) == 1:
+            raise KeyError("first read fails")
+        return real_read(*args, **kwargs)
+
+    monkeypatch.setattr(fh, "cmd_read_buffer", fail_once)
+    fh.get_gpt(0, 0, 0, 0)
+    assert len(calls) > 1
+    rsp = fh.cmd_read_buffer(0, 2, 32, False)
+    assert rsp.resp
+    assert bytes(rsp.data) == disk[2 * SECTOR:34 * SECTOR]
+    out = tmp_path / "dump.bin"
+    assert fh.cmd_read(0, 16, 6000, str(out), display=False) is True
+    assert out.read_bytes() == disk[16 * SECTOR:6016 * SECTOR]
+    assert fh.read_data_before_ack is False
