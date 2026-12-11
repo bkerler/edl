@@ -229,6 +229,8 @@ class firehose(metaclass=LogBase):
         self.serial = serial
         self.devicemodel = devicemodel
         self.skipresponse = skipresponse
+        # set when the loader sends read data before its only ACK, only reads use the skipresponse path then
+        self.read_data_before_ack = False
         self.luns = luns
         self.supported_functions = []
         self.lunsizes = {}
@@ -548,6 +550,30 @@ class firehose(metaclass=LogBase):
             tmp += res
         return tmp
 
+    def read_refused(self, chunk, bytestoread):
+        """Check the first bytes of a read that was sent without waiting for the response.
+
+        Nothing has told us yet whether the loader accepted the read. If it refused, its log
+        and NAK arrive where the data should be. Taken for data, they would end up in the
+        result and the read loop would then wait forever for the rest.
+
+        Returns (log lines, None) for a refused read and (None, bytes read so far) otherwise.
+        """
+        if not chunk.startswith(b"<?xml"):
+            return None, chunk
+        chunk = bytearray(chunk)
+        # A NAK is short and is the last thing the loader sends. Read data keeps coming. So
+        # read on until the loader goes quiet: only a NAK followed by silence is a refusal.
+        # Data that merely starts like xml is handed back in order, nothing is lost.
+        while len(chunk) < min(bytestoread, self.cfg.MaxXMLSizeInBytes):
+            more = self.cdc.read(timeout=None)
+            if more == b"":
+                if self.xml.getresponse(chunk).get("value") == "NAK":
+                    return self.xml.getlog(chunk), None
+                break
+            chunk += more
+        return None, chunk
+
     def nand_pages_attr(self):
         if self.cfg.MemoryName.lower() == "nand" and self.cfg.PAGES_PER_BLOCK:
             return f" PAGES_PER_BLOCK=\"{self.cfg.PAGES_PER_BLOCK}\""
@@ -771,7 +797,7 @@ class firehose(metaclass=LogBase):
                f" start_sector=\"{start_sector}\""
         data += self.nand_pages_attr() + "/>\n</data>"
 
-        rsp = self.xmlsend(data, self.skipresponse)
+        rsp = self.xmlsend(data, self.skipresponse or self.read_data_before_ack)
         self.cdc.xmlread = False
         time.sleep(0.01)
         if not rsp.resp:
@@ -785,7 +811,11 @@ class firehose(metaclass=LogBase):
             usb_read = self.cdc.read
             progbar.show_progress(prefix="Read", pos=0, total=total, display=display)
             worker = Thread(target=writedata, args=(filename, self.rq), daemon=True)
-            worker.start()
+            # The worker creates the output file. If the response was skipped, wait with that
+            # until the first bytes show that the loader accepted the read.
+            unchecked = bytestoread > 0 and (self.skipresponse or self.read_data_before_ack)
+            if not unchecked:
+                worker.start()
             while bytestoread > 0:
                 if self.cdc.is_serial:
                     maxsize = self.cfg.MaxPayloadSizeFromTargetInBytes
@@ -794,6 +824,18 @@ class firehose(metaclass=LogBase):
                 size = min(maxsize, bytestoread)
                 data = usb_read(size)
                 if len(data) > 0:
+                    if unchecked:
+                        unchecked = False
+                        refused, data = self.read_refused(data, bytestoread)
+                        if refused is not None:
+                            # The loader said no. Report it and leave no file, as on the normal path.
+                            self.cdc.xmlread = True
+                            self.error("Error:")
+                            for line in refused:
+                                self.error(line)
+                                self.lasterror += bytes(line + "\n", "utf-8")
+                            return False
+                        worker.start()
                     self.rq.put(data)
                     bytestoread -= len(data)
                     show_progress(prefix="Read", pos=total - bytestoread, total=total, display=display)
@@ -833,8 +875,9 @@ class firehose(metaclass=LogBase):
         data += self.nand_pages_attr() + "/>\n</data>"
 
         progbar = progress(self.cfg.SECTOR_SIZE_IN_BYTES)
-        rsp = self.xmlsend(data, self.skipresponse)
-        if "value" in rsp.data and rsp.data["value"] == "NAK":
+        rsp = self.xmlsend(data, self.skipresponse or self.read_data_before_ack)
+        # rsp.data is a dict on most paths, but raw bytes on others (skipresponse, rawmode="false")
+        if isinstance(rsp.data, dict) and rsp.data.get("value") == "NAK":
             return rsp
         self.cdc.xmlread = False
         resData = bytearray()
@@ -844,11 +887,37 @@ class firehose(metaclass=LogBase):
             return rsp
         else:
             bytestoread = self.cfg.SECTOR_SIZE_IN_BYTES * num_partition_sectors
+            if isinstance(rsp.data, (bytes, bytearray)) and rsp.data:
+                # Some loaders (TCL / KaiOS) send the sector data and the final ACK with rawmode="false"
+                # without an ACK with rawmode="true" first, so xmlsend has already read the whole transfer.
+                # Take the data from there instead of waiting for bytes that will never arrive, and send
+                # later reads (here and in cmd_read) the skipresponse way, which streams instead of buffering.
+                if self.xml.getresponse(rsp.data).get("rawmode") == "false":
+                    self.cdc.xmlread = True
+                    if len(rsp.data) < bytestoread or not rsp.data[bytestoread:].startswith(b"<?xml"):
+                        self.error("Unexpected read response layout from loader")
+                        return response(resp=False, data=resData, error=rsp.log)
+                    self.read_data_before_ack = True
+                    return response(resp=True, data=rsp.data[:bytestoread])
+                if b"<response value" not in rsp.data:
+                    # xmlsend gave up waiting, so the reply has data but no response. Report that
+                    # here. The read loop below would wait forever for bytes that are not coming.
+                    self.cdc.xmlread = True
+                    error = ["Read reply from loader ended without a response"]
+                    self.error(error[0])
+                    return response(resp=False, data=resData, error=error)
             total = bytestoread
             if display:
                 progbar.show_progress(prefix="Read", pos=total - bytestoread, total=total, display=display)
+            unchecked = self.skipresponse or self.read_data_before_ack
             while bytestoread > 0:
                 tmp = self.cdc.read(min(self.cdc.maxsize, bytestoread))
+                if unchecked and tmp:
+                    unchecked = False
+                    refused, tmp = self.read_refused(tmp, bytestoread)
+                    if refused is not None:
+                        self.cdc.xmlread = True
+                        return response(resp=False, data=resData, error=refused)
                 size = len(tmp)
                 bytestoread -= size
                 resData.extend(tmp)
@@ -884,8 +953,16 @@ class firehose(metaclass=LogBase):
             resp = self.cmd_read_buffer(lun, 0, 1, False)
         except Exception as err:
             self.debug(str(err))
-            self.skipresponse = True
-            resp = self.cmd_read_buffer(lun, 0, 1, False)
+            # retry the read the skipresponse way, but keep writes waiting for their ACK (#808)
+            before = self.read_data_before_ack
+            self.read_data_before_ack = True
+            try:
+                resp = self.cmd_read_buffer(lun, 0, 1, False)
+            finally:
+                # Only this one retry is streamed. A loader that really sends its data first is
+                # recognised by cmd_read_buffer, which sets the flag itself. Leaving it set here
+                # would stream every later read from a normal loader and save its ACK as data.
+                self.read_data_before_ack = before
 
         if not resp.resp:
             for line in resp.error:
@@ -1111,7 +1188,7 @@ class firehose(metaclass=LogBase):
                             self.error(f"Error:{rsp}")
                             sys.exit()
                     except Exception as e:
-                        pass
+                        self.error(f"Error on configure: {type(e).__name__}: {e}")
                 elif "ERROR" in line or "WARN" in line:
                     if "ERROR" in line:
                         self.error(line)
