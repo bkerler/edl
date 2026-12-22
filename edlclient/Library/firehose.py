@@ -11,6 +11,7 @@ import json
 import logging
 import os.path
 import platform
+import re
 import sys
 import time
 from binascii import hexlify
@@ -1230,6 +1231,23 @@ class firehose(metaclass=LogBase):
             return self.lunsizes[lun]
         return guid_gpt.totalsectors
 
+    def _update_chip_serial(self, line: str) -> None:
+        """只读取序列号字段，不把后面的 Chip ID 当作设备序列号。"""
+        match = re.search(
+            r"\bchip serial num(?:ber)?\b\s*[:=]?\s*\(?\s*(0x[0-9a-f]+|[0-9]+)\b"
+            r"(?:\s*\(\s*(0x[0-9a-f]+)\s*\))?", line, re.IGNORECASE)
+        if match is None:
+            return
+        token = match.group(2) or match.group(1)
+        try:
+            serial = int(token, 16 if token.lower().startswith("0x") else 10)
+        except ValueError as err:
+            self.debug(str(err))
+            return
+        # 部分加载器用 0 表示未知，不能覆盖 Sahara 已读到的非零序列号。
+        if serial or self.serial is None:
+            self.serial = serial
+
     def get_supported_functions(self):
         supfunc = False
         info = self.cmd_nop()
@@ -1243,13 +1261,7 @@ class firehose(metaclass=LogBase):
             for line in info:
                 if "chip serial num" in line.lower():
                     self.info(line)
-                    try:
-                        serial = line.split("0x")[1][:-1]
-                        self.serial = int(serial, 16)
-                    except Exception as err:  # pylint: disable=broad-except
-                        self.debug(str(err))
-                        serial = line.split(": ")[2]
-                        self.serial = int(serial.split(" ")[0])
+                    self._update_chip_serial(line)
                 if supfunc and "end of supported functions" not in line.lower():
                     rs = line.replace("\n", "")
                     if rs != "":
@@ -1309,15 +1321,7 @@ class firehose(metaclass=LogBase):
             for line in info:
                 self.info(line)
                 if "chip serial num" in line.lower():
-                    try:
-                        serial = line.split("0x")[1][:-1]
-                        if ")" in serial:
-                            serial = serial[:serial.rfind(")")]
-                        self.serial = int(serial, 16)
-                    except Exception as err:  # pylint: disable=broad-except
-                        self.debug(str(err))
-                        serial = line.split(": ")[2]
-                        self.serial = int(serial.split(" ")[0])
+                    self._update_chip_serial(line)
                 if supfunc and "end of supported functions" not in line.lower():
                     rs = line.replace("\n", "")
                     if rs != "":
@@ -1345,9 +1349,9 @@ class firehose(metaclass=LogBase):
                     "programmer": self.cfg.programmer,
                     "serial": self.serial
                 }
-                if os.path.exists("edl_config.json"):
+                if self.serial and os.path.exists("edl_config.json"):
                     data = json.loads(open("edl_config.json", "rb").read().decode('utf-8'))
-                    if "serial" in data and data["serial"] != state["serial"]:
+                    if data.get("serial") != self.serial:
                         open("edl_config.json", "w").write(json.dumps(state))
                     else:
                         self.supported_functions = data["supported_functions"]
