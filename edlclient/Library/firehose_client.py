@@ -13,6 +13,7 @@ import json
 from binascii import hexlify, unhexlify
 from struct import unpack, pack
 from edlclient.Library.firehose import firehose
+from edlclient.Library.sparse import QCSparse
 from edlclient.Library.xmlparser import xmlparser
 from edlclient.Library.utils import do_tcp_server
 from edlclient.Library.utils import LogBase, getint
@@ -43,12 +44,19 @@ def _open_or_none(path, mode, log):
         return None
 
 
-def _file_size(path, log):
-    """Return the size of path (0 and a message if it can't be read)."""
+def _image_size(path, log):
+    """
+    Return the number of bytes writing path takes up on the storage: a sparse
+    image is written unpacked, so its file size says nothing about that
+    (0 and a message if it can't be read).
+    """
     try:
+        with QCSparse(path, logging.ERROR) as sparse:
+            if sparse.readheader():
+                return sparse.getsize()
         return os.stat(path).st_size
     except OSError as err:
-        log(f"Failed to stat {path}: {err}")
+        log(f"Failed to read {path}: {err}")
         return 0
 
 
@@ -755,13 +763,13 @@ class firehose_client(metaclass=LogBase):
                     bad = True
                     continue
                 if partitionname.lower() == "gpt":
-                    sectors = _file_size(filename, self.error) // self.firehose.cfg.SECTOR_SIZE_IN_BYTES
+                    sectors = _image_size(filename, self.error) // self.firehose.cfg.SECTOR_SIZE_IN_BYTES
                     res = [True, lun, sectors]
                 else:
                     res = self.firehose.detect_partition(options, partitionname)
                 if res[0]:
                     lun = res[1]
-                    filesize = _file_size(filename, self.error)
+                    filesize = _image_size(filename, self.error)
                     sectors = filesize // self.firehose.cfg.SECTOR_SIZE_IN_BYTES
                     if (filesize % self.firehose.cfg.SECTOR_SIZE_IN_BYTES) > 0:
                         sectors += 1
@@ -833,7 +841,7 @@ class firehose_client(metaclass=LogBase):
                         continue
                     if partname in guid_gpt.partentries:
                         partition = guid_gpt.partentries[partname]
-                        filesize = _file_size(filename, self.error)
+                        filesize = _image_size(filename, self.error)
                         sectors = filesize // self.firehose.cfg.SECTOR_SIZE_IN_BYTES
                         if (filesize % self.firehose.cfg.SECTOR_SIZE_IN_BYTES) > 0:
                             sectors += 1
@@ -1016,6 +1024,18 @@ class firehose_client(metaclass=LogBase):
                                         "+" in start_sector:
                                     start_sector = start_sector.replace(".", "")
                                     start_sector = eval(start_sector)
+                                filesize = _image_size(filename, self.error)
+                                sectors = filesize // self.firehose.cfg.SECTOR_SIZE_IN_BYTES
+                                if (filesize % self.firehose.cfg.SECTOR_SIZE_IN_BYTES) > 0:
+                                    sectors += 1
+                                # 0 (or none) means no limit, such as for a userdata that grows
+                                max_sectors = elem.get("num_partition_sectors", "")
+                                max_sectors = int(max_sectors) if max_sectors.isdigit() else 0
+                                if 0 < max_sectors < sectors:
+                                    self.error(f"Error: {filename} has {sectors} sectors but {xml} only " +
+                                               f"has {max_sectors} for {elem.get('label')}. Skipping it.")
+                                    success = False
+                                    continue
                                 self.info(f"[qfil] programming {filename} to partition({partition_number})" +
                                           f"@sector({start_sector})...")
 
